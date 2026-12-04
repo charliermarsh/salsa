@@ -10,7 +10,9 @@ use crate::plumbing::ZalsaLocal;
 use crate::sync::thread;
 use crate::tracked_struct::Identity;
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
-use crate::zalsa_local::{ActiveQueryGuard, QueryEdge, QueryEdgeKind, QueryRevisions};
+use crate::zalsa_local::{
+    ActiveQueryGuard, CycleEdgeCache, QueryEdge, QueryEdgeKind, QueryRevisions,
+};
 use crate::{Cancelled, Cycle, tracing};
 use crate::{DatabaseKeyIndex, Event, EventKind, Id};
 
@@ -921,11 +923,18 @@ fn assert_no_new_cycle_heads(
     }
 }
 
+#[derive(Default)]
+struct FlattenState {
+    flattened: FxIndexSet<QueryEdge>,
+    seen: FxHashSet<DatabaseKeyIndex>,
+    cache: CycleEdgeCache,
+}
+
 thread_local! {
     /// Pool the `seen` and `flattened` sets for reuse on the same thread.
     ///
     /// Benchmarks showed that repeatedly allocating and regrowing those sets is expensive.
-    static FLATTEN_MAPS: std::cell::Cell<Option<(FxIndexSet<QueryEdge>, FxHashSet<DatabaseKeyIndex>)>> = const { std::cell::Cell::new(None) };
+    static FLATTEN_STATE: std::cell::Cell<Option<FlattenState>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn complete_cycle_query(
@@ -933,23 +942,23 @@ pub(super) fn complete_cycle_query(
     active_query: ActiveQueryGuard<'_>,
     iteration: IterationStamp,
 ) -> CompletedQuery {
-    let (mut flattened, mut seen) = FLATTEN_MAPS.take().unwrap_or_default();
+    let mut state = FLATTEN_STATE.take().unwrap_or_default();
+    let FlattenState {
+        flattened,
+        seen,
+        cache,
+    } = &mut state;
 
     debug_assert!(flattened.is_empty());
     debug_assert!(seen.is_empty());
 
     let detached_query = active_query.detach();
     flattened.reserve(detached_query.input_outputs().len());
-    flatten_cycle_dependencies(
-        zalsa,
-        detached_query.input_outputs(),
-        &mut flattened,
-        &mut seen,
-    );
+    flatten_cycle_dependencies(zalsa, detached_query.input_outputs(), flattened, seen);
 
     seen.clear();
     let completion = detached_query.pop_completion(iteration, true);
-    let completed_query = completion.finish(&mut flattened);
+    let completed_query = completion.finish(flattened, Some(cache));
     #[cfg(feature = "accumulator")]
     assert!(
         completed_query
@@ -959,7 +968,7 @@ pub(super) fn complete_cycle_query(
             .is_empty(),
         "Fixpoint iteration doesn't support accumulated values because it doesn't preserve the original query dependency tree."
     );
-    FLATTEN_MAPS.set(Some((flattened, seen)));
+    FLATTEN_STATE.set(Some(state));
     completed_query
 }
 

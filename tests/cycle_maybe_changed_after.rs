@@ -206,3 +206,50 @@ fn nested_cycle_fewer_dependencies_in_first_iteration() {
         assert_eq!(result, 8);
     }
 }
+
+#[salsa::input]
+struct Member {
+    #[returns(copy)]
+    value: u32,
+}
+
+#[salsa::input(singleton)]
+struct Group {
+    #[returns(ref)]
+    members: Vec<Member>,
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _| 0)]
+fn group_max(db: &dyn Database) -> u32 {
+    let members = Group::get(db).members(db);
+    let first = member_max(db, members[0]);
+    let last = member_max(db, members[members.len() - 1]);
+    members
+        .iter()
+        .map(|member| member.value(db))
+        .fold(first.max(last), u32::max)
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+fn member_max(db: &dyn Database, member: Member) -> u32 {
+    member.value(db).max(group_max(db))
+}
+
+/// The first and last members each read their own input before inheriting all
+/// the inputs of the group. Editing a middle input must invalidate both members
+/// even when queried directly in the next revision.
+#[test]
+fn large_cycle_with_overlapping_dependencies() {
+    let mut db = salsa::DatabaseImpl::default();
+    let members: Vec<_> = (0..512).map(|_| Member::new(&db, 1)).collect();
+    let first = members[0];
+    let middle = members[256];
+    let last = members[511];
+    Group::new(&db, members);
+
+    assert_eq!(group_max(&db), 1);
+    middle.set_value(&mut db).to(5);
+    assert_eq!(member_max(&db, last), 5);
+    middle.set_value(&mut db).to(1);
+    assert_eq!(member_max(&db, first), 1);
+}

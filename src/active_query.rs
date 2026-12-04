@@ -11,7 +11,9 @@ use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
 use crate::tracked_struct::{Disambiguator, DisambiguatorMap, IdentityHash, IdentityMap};
-use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra};
+use crate::zalsa_local::{
+    CycleEdgeCache, OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra,
+};
 use crate::{
     Id,
     cycle::{CycleHeads, IterationStamp},
@@ -424,7 +426,7 @@ impl QueryStack {
             push_len,
         );
         let completion = active_query.prepare_completion(iteration, false);
-        completion.finish(&mut active_query.input_outputs)
+        completion.finish(&mut active_query.input_outputs, None)
     }
 
     pub(crate) fn pop_detached_completion(
@@ -476,17 +478,13 @@ pub(crate) struct QueryCompletion {
 impl QueryCompletion {
     /// Builds the [`CompletedQuery`] from the given edges, leaving `input_outputs` empty
     /// for reuse.
-    pub(crate) fn finish(self, input_outputs: &mut FxIndexSet<QueryEdge>) -> CompletedQuery {
-        // `QueryEdge` is `Copy`, so copy the edges in their existing order, then clear the set.
-        // This preserves the dependency order of `drain(..)` while using a plain slice iterator
-        // and bypassing `drain`'s generic index-removal bookkeeping. For a full drain, that
-        // bookkeeping clears the hash table; there are no remaining indices to rebuild.
-        let edges = input_outputs.iter().copied();
-        let origin_and_extra = if self.untracked_read {
-            OriginAndExtra::derived_untracked(edges, self.extra)
-        } else {
-            OriginAndExtra::derived(edges, self.extra)
-        };
+    pub(crate) fn finish(
+        self,
+        input_outputs: &mut FxIndexSet<QueryEdge>,
+        cache: Option<&mut CycleEdgeCache>,
+    ) -> CompletedQuery {
+        let origin_and_extra =
+            OriginAndExtra::from_query(input_outputs, self.untracked_read, self.extra, cache);
         clear_input_outputs(input_outputs);
         CompletedQuery {
             revisions: QueryRevisions {

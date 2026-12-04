@@ -651,7 +651,7 @@ fn flatten_cycle_head_dependencies(
         return;
     }
 
-    let inputs = memo_header.origin().inputs();
+    let origin = memo_header.origin();
 
     match cycle_recovery_strategy {
         // Queries with cycle handling already flattened their own dependencies when completing
@@ -661,18 +661,18 @@ fn flatten_cycle_head_dependencies(
         // expected index.
         CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
             let mut expected_index = 0;
-            for input in inputs.map(QueryEdge::input) {
+            origin.edges().for_each_input(|input| {
                 if flattened_input_outputs.get_index(expected_index) == Some(&input) {
                     expected_index += 1;
                 } else {
                     let (index, _) = flattened_input_outputs.insert_full(input);
                     expected_index = index + 1;
                 }
-            }
+            });
         }
         // For regular queries, recurse
         CycleRecoveryStrategy::Panic => {
-            for input in inputs {
+            for input in origin.inputs() {
                 let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
                 ingredient.flatten_cycle_head_dependencies(
                     zalsa,
