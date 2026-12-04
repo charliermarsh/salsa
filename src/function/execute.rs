@@ -10,7 +10,9 @@ use crate::plumbing::ZalsaLocal;
 use crate::sync::thread;
 use crate::tracked_struct::Identity;
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
-use crate::zalsa_local::{ActiveQueryGuard, QueryEdge, QueryEdgeKind, QueryRevisions};
+use crate::zalsa_local::{
+    ActiveQueryGuard, CycleRole, Flattened, QueryEdge, QueryEdgeKind, QueryRevisions,
+};
 use crate::{Cancelled, Cycle, tracing};
 use crate::{DatabaseKeyIndex, Event, EventKind, Id};
 
@@ -755,7 +757,8 @@ fn complete_cycle_participant(
         panic!("{database_key_index:?}: execute: too many cycle iterations")
     });
 
-    let mut completed_query = complete_cycle_query(zalsa, active_query, iteration);
+    let mut completed_query =
+        complete_cycle_query(zalsa, active_query, iteration, CycleRole::Participant);
 
     *completed_query.revisions.verified_final.get_mut() = false;
     completed_query
@@ -783,7 +786,14 @@ fn try_complete_cycle_head(
     let me = active_query.database_key_index;
     let zalsa = claim_guard.zalsa();
 
-    let mut completed_query = complete_cycle_query(zalsa, active_query, iteration);
+    // Only the outermost head drives the next iteration. Publish its inputs
+    // once so every participant can inherit the same contiguous list.
+    let role = if outer_cycle.is_some() {
+        CycleRole::Participant
+    } else {
+        CycleRole::Head
+    };
+    let mut completed_query = complete_cycle_query(zalsa, active_query, iteration, role);
 
     // It's important to force a re-execution of the cycle if `changed_at` or `durability` has changed
     // to ensure the reduced durability and changed propagates to all queries depending on this head.
@@ -925,21 +935,21 @@ thread_local! {
     /// Pool the `seen` and `flattened` sets for reuse on the same thread.
     ///
     /// Benchmarks showed that repeatedly allocating and regrowing those sets is expensive.
-    static FLATTEN_MAPS: std::cell::Cell<Option<(FxIndexSet<QueryEdge>, FxHashSet<DatabaseKeyIndex>)>> = const { std::cell::Cell::new(None) };
+    static FLATTEN_MAPS: std::cell::Cell<Option<(Flattened, FxHashSet<DatabaseKeyIndex>)>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn complete_cycle_query(
     zalsa: &Zalsa,
     active_query: ActiveQueryGuard<'_>,
     iteration: IterationStamp,
+    role: CycleRole,
 ) -> CompletedQuery {
     let (mut flattened, mut seen) = FLATTEN_MAPS.take().unwrap_or_default();
 
-    debug_assert!(flattened.is_empty());
     debug_assert!(seen.is_empty());
 
     let detached_query = active_query.detach();
-    flattened.reserve(detached_query.input_outputs().len());
+    flattened.begin(role, detached_query.input_outputs().len());
     flatten_cycle_dependencies(
         zalsa,
         detached_query.input_outputs(),
@@ -949,7 +959,7 @@ pub(super) fn complete_cycle_query(
 
     seen.clear();
     let completion = detached_query.pop_completion(iteration, true);
-    let completed_query = completion.finish(&mut flattened);
+    let completed_query = completion.finish(|untracked, extra| flattened.finish(untracked, extra));
     #[cfg(feature = "accumulator")]
     assert!(
         completed_query
@@ -968,7 +978,7 @@ pub(super) fn complete_cycle_query(
 fn flatten_cycle_dependencies(
     zalsa: &Zalsa,
     direct_input_outputs: &FxIndexSet<QueryEdge>,
-    flattened: &mut FxIndexSet<QueryEdge>,
+    flattened: &mut Flattened,
     seen: &mut FxHashSet<DatabaseKeyIndex>,
 ) {
     // Don't insert the key of `head` here. This is important to ensure that we copy over the

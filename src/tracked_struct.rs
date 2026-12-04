@@ -25,7 +25,7 @@ use crate::sync::Arc;
 use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::table::{Slot, Table};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
-use crate::zalsa_local::QueryEdge;
+use crate::zalsa_local::{Flattened, QueryEdge};
 use crate::{Durability, Event, EventKind, Id, Revision};
 
 pub mod tracked_field;
@@ -975,7 +975,7 @@ where
         &self,
         _zalsa: &Zalsa,
         _id: Id,
-        _flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
+        _flattened_input_outputs: &mut Flattened,
         _seen: &mut FxHashSet<DatabaseKeyIndex>,
     ) {
         panic!("nothing should ever depend on a tracked struct directly")

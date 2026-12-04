@@ -8,7 +8,7 @@ use crate::input::{Configuration, IngredientImpl, Value};
 use crate::sync::Arc;
 use crate::table::memo::MemoTableTypes;
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
-use crate::zalsa_local::QueryEdge;
+use crate::zalsa_local::{Flattened, QueryEdge};
 use crate::{DatabaseKeyIndex, Id, Revision};
 
 /// Ingredient used to represent the fields of a `#[salsa::input]`.
@@ -87,7 +87,7 @@ where
         &self,
         _zalsa: &Zalsa,
         id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
+        flattened_input_outputs: &mut Flattened,
         _seen: &mut FxHashSet<crate::DatabaseKeyIndex>,
     ) {
         flattened_input_outputs.insert(QueryEdge::input(self.database_key_index(id)));

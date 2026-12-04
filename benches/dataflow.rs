@@ -219,3 +219,23 @@ fn converge_diverge_nested(bencher: divan::Bencher) {
             assert_eq!(infer_definition(db, *def_x0), Type::Values(Box::from([0])));
         });
 }
+
+/// Each definition reads the same provisional use and its own increment.
+/// In the next iteration all definitions inherit the previous use's inputs.
+#[divan::bench(args = [128, 512, 2048])]
+fn many_cycle_participants(bencher: divan::Bencher, count: usize) {
+    bencher
+        .with_inputs(|| {
+            let mut db = salsa::DatabaseImpl::new();
+            let mut definitions = vec![Definition::new(&db, None, 1)];
+            definitions.extend((0..count).map(|_| Definition::new(&db, None, 0)));
+            let use_ = Use::new(&db, definitions.clone());
+            for def in &definitions[1..] {
+                def.set_base(&mut db).to(Some(use_));
+            }
+            (db, use_)
+        })
+        .bench_local_refs(|(db, use_)| {
+            assert_eq!(infer_use(db, *use_), Type::Values(Box::from([1])));
+        });
+}

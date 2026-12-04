@@ -8,7 +8,7 @@ use crate::sync::Arc;
 use crate::table::Table;
 use crate::table::memo::MemoTableTypes;
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa, transmute_data_mut_ptr, transmute_data_ptr};
-use crate::zalsa_local::QueryEdge;
+use crate::zalsa_local::{Flattened, QueryEdge};
 use crate::{DatabaseKeyIndex, Id, Revision};
 
 /// A "jar" is a group of ingredients that are added atomically.
@@ -149,7 +149,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         &self,
         zalsa: &Zalsa,
         id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
+        flattened_input_outputs: &mut Flattened,
         seen: &mut FxHashSet<DatabaseKeyIndex>,
     );
 

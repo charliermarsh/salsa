@@ -14,7 +14,7 @@ use crate::plumbing::ZalsaLocal;
 use crate::sync::Arc;
 use crate::table::memo::MemoTableTypes;
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
-use crate::zalsa_local::QueryEdge;
+use crate::zalsa_local::{Flattened, QueryEdge};
 use crate::{Database, DatabaseKeyIndex, Id, Revision};
 
 mod accumulated;
@@ -141,7 +141,7 @@ impl<A: Accumulator> Ingredient for IngredientImpl<A> {
         &self,
         _zalsa: &Zalsa,
         _id: Id,
-        _flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
+        _flattened_input_outputs: &mut Flattened,
         _seen: &mut FxHashSet<DatabaseKeyIndex>,
     ) {
         panic!("nothing should ever depend on an accumulator directly")
