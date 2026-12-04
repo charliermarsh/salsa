@@ -24,7 +24,7 @@ use crate::sync::{Arc, Mutex, max_parallelism};
 use crate::table::Slot;
 use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
-use crate::zalsa_local::QueryEdge;
+use crate::zalsa_local::{Flattened, QueryEdge};
 use crate::{DatabaseKeyIndex, Event, EventKind, Id, Revision};
 
 #[cfg(not(test))]
@@ -1163,7 +1163,7 @@ where
         &self,
         _zalsa: &Zalsa,
         id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
+        flattened_input_outputs: &mut Flattened,
         _seen: &mut FxHashSet<DatabaseKeyIndex>,
     ) {
         flattened_input_outputs.insert(QueryEdge::input(self.database_key_index(id)));

@@ -1,7 +1,8 @@
-mod shared_edges;
+mod cycle_inputs;
 
-pub(crate) use shared_edges::CycleEdgeCache;
-use shared_edges::SharedEdges;
+pub(crate) use cycle_inputs::CycleRole;
+pub use cycle_inputs::Flattened;
+use cycle_inputs::Snapshot;
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::{RefCell, UnsafeCell};
@@ -509,6 +510,14 @@ impl QueryRevisions {
     }
 
     #[cfg(feature = "salsa_unstable")]
+    pub(crate) fn shared_allocation(&self) -> Option<(usize, usize)> {
+        match self.origin().edges().data {
+            QueryEdgesData::Snapshot(snapshot) => Some(snapshot.shared_allocation()),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "salsa_unstable")]
     pub(crate) fn allocation_size(&self) -> usize {
         let QueryRevisions {
             changed_at: _,
@@ -905,8 +914,8 @@ enum QueryEdgeLayout {
     /// allocating a separate overflow object for each wide edge.
     Wide = 0b100,
 
-    /// A large cycle participant shares runs of packed inputs with other memos.
-    Shared = 0b1000,
+    /// A cycle participant can inherit an immutable list of packed inputs.
+    Snapshot = 0b1000,
 }
 
 /// Encodes the semantic origin kind and retained edge layout in a single byte.
@@ -939,7 +948,7 @@ impl QueryOriginTag {
         match self.0 & Self::LAYOUT_MASK {
             0 => QueryEdgeLayout::Packed,
             0b100 => QueryEdgeLayout::Wide,
-            0b1000 => QueryEdgeLayout::Shared,
+            0b1000 => QueryEdgeLayout::Snapshot,
             _ => panic!("invalid query edge layout"),
         }
     }
@@ -955,7 +964,7 @@ impl QueryOriginTag {
 /// | Assigned | Yes   | `Box<AssignedOriginAndExtra>`                   | [`IngredientIndex`] |
 /// | Derived  | No    | `SliceWithHeader<(), E>`                       | Edge count          |
 /// | Derived  | Yes   | `SliceWithHeader<QueryRevisionsExtraInner, E>` | Edge count          |
-/// | Derived  | Yes   | `Box<SharedOriginAndExtra>`                      | Edge count          |
+/// | Derived  | Yes   | `Box<SnapshotOriginAndExtra>`                   | Edge count          |
 ///
 /// `E` is [`PackedQueryEdge`] or [`QueryEdge`], as recorded by [`QueryOriginTag`]. Assigned origins
 /// without extra data require no allocation. Assigned origins with extra data use a regular box.
@@ -980,7 +989,7 @@ unsafe impl Send for OriginAndExtra
 where
     Id: Send,
     QueryRevisionsExtraInner: Send,
-    SharedEdges: Send,
+    Snapshot: Send,
     PackedQueryEdge: Send,
     QueryEdge: Send,
 {
@@ -991,43 +1000,49 @@ unsafe impl Sync for OriginAndExtra
 where
     Id: Sync,
     QueryRevisionsExtraInner: Sync,
-    SharedEdges: Sync,
+    Snapshot: Sync,
     PackedQueryEdge: Sync,
     QueryEdge: Sync,
 {
 }
 
 impl OriginAndExtra {
+    #[inline]
     pub(crate) fn from_query(
-        edges: &crate::hash::FxIndexSet<QueryEdge>,
+        edges: impl ExactSizeIterator<Item = QueryEdge>,
         untracked: bool,
         extra: QueryRevisionsExtra,
-        cache: Option<&mut CycleEdgeCache>,
     ) -> Self {
+        if untracked {
+            Self::derived_untracked(edges, extra)
+        } else {
+            Self::derived(edges, extra)
+        }
+    }
+
+    fn snapshot(edges: Snapshot, untracked: bool, extra: QueryRevisionsExtra) -> Self {
         let kind = if untracked {
             DerivedOriginKind::DerivedUntracked
         } else {
             DerivedOriginKind::Derived
         };
-        if let Some(shared) = cache.and_then(|cache| cache.store(edges)) {
-            let allocation = Box::into_raw(Box::new(SharedOriginAndExtra {
-                extra: extra
-                    .0
-                    .expect("cycle completion reserves extra revision data"),
-                edges: shared,
-            }));
-            return Self {
-                tag: OriginAndExtraTag::with_extra(QueryOriginTag::derived(
-                    kind,
-                    QueryEdgeLayout::Shared,
-                )),
-                payload: OriginAndExtraPayload {
-                    allocation: NonNull::new(allocation).unwrap().cast(),
-                },
-                metadata: edges.len() as u32,
-            };
+        let metadata = u32::try_from(edges.len()).expect("too many query edges");
+        let allocation = Box::into_raw(Box::new(SnapshotOriginAndExtra {
+            extra: extra
+                .0
+                .expect("cycle completion reserves extra revision data"),
+            edges,
+        }));
+        Self {
+            tag: OriginAndExtraTag::with_extra(QueryOriginTag::derived(
+                kind,
+                QueryEdgeLayout::Snapshot,
+            )),
+            payload: OriginAndExtraPayload {
+                allocation: NonNull::new(allocation).unwrap().cast(),
+            },
+            metadata,
         }
-        Self::new_derived_with_kind(edges.iter().copied(), kind, extra)
     }
 
     #[inline]
@@ -1267,9 +1282,13 @@ impl OriginAndExtra {
                 let edges = unsafe {
                     let allocation = self.payload.allocation;
                     match (self.tag.layout(), tag.layout()) {
-                        (_, QueryEdgeLayout::Shared) => QueryEdges {
-                            data: QueryEdgesData::Shared(&allocation.cast::<SharedOriginAndExtra>().as_ref().edges),
-                        },
+                        (OriginAndExtraLayout::WithoutExtra, QueryEdgeLayout::Snapshot) => {
+                            panic!("cycle snapshots always have extra data")
+                        }
+                        (OriginAndExtraLayout::WithExtra, QueryEdgeLayout::Snapshot) => {
+                            let origin = allocation.cast::<SnapshotOriginAndExtra>().as_ref();
+                            QueryEdges { data: QueryEdgesData::Snapshot(&origin.edges) }
+                        }
                         (OriginAndExtraLayout::WithoutExtra, QueryEdgeLayout::Packed) => {
                             QueryEdges::packed(
                                 SliceWithHeader::<(), PackedQueryEdge>::slice(allocation, length)
@@ -1316,15 +1335,15 @@ impl OriginAndExtra {
             (OriginAndExtraLayout::WithExtra, QueryOriginKind::Assigned, _) => {
                 std::mem::size_of::<AssignedOriginAndExtra>()
             }
-            (_, _, QueryEdgeLayout::Shared) => {
-                // SAFETY: Shared origins own a live `SharedOriginAndExtra` allocation.
+            (_, _, QueryEdgeLayout::Snapshot) => {
+                // SAFETY: Snapshot origins own a live `SnapshotOriginAndExtra` allocation.
                 let shared = unsafe {
                     self.payload
                         .allocation
-                        .cast::<SharedOriginAndExtra>()
+                        .cast::<SnapshotOriginAndExtra>()
                         .as_ref()
                 };
-                size_of::<SharedOriginAndExtra>() + shared.edges.allocation_size()
+                size_of::<SnapshotOriginAndExtra>() + shared.edges.local_size()
             }
             (_, _, QueryEdgeLayout::Packed) => self.derived_allocation_size::<PackedQueryEdge>(),
             (_, _, QueryEdgeLayout::Wide) => self.derived_allocation_size::<QueryEdge>(),
@@ -1372,7 +1391,13 @@ impl Drop for OriginAndExtra {
                 unsafe {
                     let allocation = self.payload.allocation;
                     match (layout, edge_layout) {
-                        (_, QueryEdgeLayout::Shared) => drop(Box::from_raw(allocation.cast::<SharedOriginAndExtra>().as_ptr())),
+                        (OriginAndExtraLayout::WithoutExtra, QueryEdgeLayout::Snapshot) => {
+                            panic!("cycle snapshots always have extra data")
+                        }
+                        (OriginAndExtraLayout::WithExtra, QueryEdgeLayout::Snapshot) => {
+                            let origin = allocation.cast::<SnapshotOriginAndExtra>();
+                            drop(Box::from_raw(origin.as_ptr()));
+                        }
                         (OriginAndExtraLayout::WithoutExtra, QueryEdgeLayout::Packed) => drop(
                             SliceWithHeader::<(), PackedQueryEdge>::from_raw_parts(
                                 allocation, length,
@@ -1467,9 +1492,9 @@ struct AssignedOriginAndExtra {
 
 // As with inline origins, `extra` must be the first field for `OriginAndExtra::extra`.
 #[repr(C)]
-struct SharedOriginAndExtra {
+struct SnapshotOriginAndExtra {
     extra: QueryRevisionsExtraInner,
-    edges: SharedEdges,
+    edges: Snapshot,
 }
 
 /// Owns one allocation containing a header followed by an inline slice:
@@ -1793,7 +1818,7 @@ pub struct QueryEdges<'a> {
 enum QueryEdgesData<'a> {
     Packed(&'a [PackedQueryEdge]),
     Wide(&'a [QueryEdge]),
-    Shared(&'a SharedEdges),
+    Snapshot(&'a Snapshot),
 }
 
 impl<'a> QueryEdges<'a> {
@@ -1810,11 +1835,11 @@ impl<'a> QueryEdges<'a> {
     }
 
     #[cfg(feature = "accumulator")]
-    pub(crate) const fn len(self) -> usize {
+    pub(crate) fn len(self) -> usize {
         match self.data {
             QueryEdgesData::Packed(edges) => edges.len(),
             QueryEdgesData::Wide(edges) => edges.len(),
-            QueryEdgesData::Shared(edges) => edges.len(),
+            QueryEdgesData::Snapshot(edges) => edges.len(),
         }
     }
 
@@ -1823,7 +1848,7 @@ impl<'a> QueryEdges<'a> {
         match self.data {
             QueryEdgesData::Packed(edges) => std::mem::size_of_val(edges),
             QueryEdgesData::Wide(edges) => std::mem::size_of_val(edges),
-            QueryEdgesData::Shared(edges) => edges.allocation_size(),
+            QueryEdgesData::Snapshot(edges) => edges.local_size() + edges.shared_allocation().1,
         }
     }
 
@@ -1831,41 +1856,41 @@ impl<'a> QueryEdges<'a> {
         let data = match self.data {
             QueryEdgesData::Packed(edges) => QueryEdgeIterData::Packed(edges.iter()),
             QueryEdgesData::Wide(edges) => QueryEdgeIterData::Wide(edges.iter()),
-            QueryEdgesData::Shared(edges) => QueryEdgeIterData::Shared(edges.iter()),
+            QueryEdgesData::Snapshot(edges) => QueryEdgeIterData::Snapshot(edges, 0..edges.len()),
         };
 
         QueryEdgeIter { data }
     }
 
-    /// Flattening visits every input of every cycle participant. Dispatch once
-    /// per contiguous slice so the inner loop can read packed edges directly.
-    pub(crate) fn for_each_input(self, mut visit: impl FnMut(QueryEdge)) {
+    /// Dispatch once per slice during verification. A changed input must stop
+    /// the traversal before any later inputs or outputs are touched.
+    #[inline]
+    pub(crate) fn try_for_each<E>(
+        self,
+        mut visit: impl FnMut(QueryEdge) -> Result<(), E>,
+    ) -> Result<(), E> {
+        // Use the same loop for a standalone packed list and each inherited slice.
+        fn packed<E>(
+            edges: &[PackedQueryEdge],
+            visit: &mut impl FnMut(QueryEdge) -> Result<(), E>,
+        ) -> Result<(), E> {
+            for edge in edges {
+                visit(edge.edge())?;
+            }
+            Ok(())
+        }
         match self.data {
-            QueryEdgesData::Packed(edges) => edges
-                .iter()
-                .copied()
-                .map(PackedQueryEdge::edge)
-                .for_each(visit),
-            QueryEdgesData::Wide(edges) => edges
-                .iter()
-                .copied()
-                .filter(|edge| edge.kind() == QueryEdgeKind::Input)
-                .for_each(visit),
-            QueryEdgesData::Shared(edges) => {
-                for slice in edges.slices() {
-                    slice
-                        .iter()
-                        .copied()
-                        .map(PackedQueryEdge::edge)
-                        .for_each(&mut visit);
-                }
+            QueryEdgesData::Wide(edges) => edges.iter().copied().try_for_each(visit),
+            QueryEdgesData::Packed(edges) => packed(edges, &mut visit),
+            QueryEdgesData::Snapshot(edges) => {
+                edges.try_for_each(|slice| packed(slice, &mut visit))
             }
         }
     }
 
     pub(crate) fn iter_outputs(self) -> impl DoubleEndedIterator<Item = QueryEdge> + use<'a> {
         let wide_edges = match self.data {
-            QueryEdgesData::Packed(_) | QueryEdgesData::Shared(_) => &[][..],
+            QueryEdgesData::Packed(_) | QueryEdgesData::Snapshot(_) => &[][..],
             QueryEdgesData::Wide(edges) => edges,
         };
 
@@ -1888,7 +1913,7 @@ pub struct QueryEdgeIter<'a> {
 enum QueryEdgeIterData<'a> {
     Packed(std::slice::Iter<'a, PackedQueryEdge>),
     Wide(std::slice::Iter<'a, QueryEdge>),
-    Shared(shared_edges::Iter<'a>),
+    Snapshot(&'a Snapshot, std::ops::Range<usize>),
 }
 
 impl Iterator for QueryEdgeIter<'_> {
@@ -1898,7 +1923,7 @@ impl Iterator for QueryEdgeIter<'_> {
         match &mut self.data {
             QueryEdgeIterData::Packed(edges) => edges.next().copied().map(PackedQueryEdge::edge),
             QueryEdgeIterData::Wide(edges) => edges.next().copied(),
-            QueryEdgeIterData::Shared(edges) => edges.next(),
+            QueryEdgeIterData::Snapshot(edges, indices) => indices.next().map(|i| edges.edge(i)),
         }
     }
 
@@ -1915,7 +1940,9 @@ impl DoubleEndedIterator for QueryEdgeIter<'_> {
                 edges.next_back().copied().map(PackedQueryEdge::edge)
             }
             QueryEdgeIterData::Wide(edges) => edges.next_back().copied(),
-            QueryEdgeIterData::Shared(edges) => edges.next_back(),
+            QueryEdgeIterData::Snapshot(edges, indices) => {
+                indices.next_back().map(|i| edges.edge(i))
+            }
         }
     }
 }
@@ -1925,7 +1952,7 @@ impl ExactSizeIterator for QueryEdgeIter<'_> {
         match &self.data {
             QueryEdgeIterData::Packed(edges) => edges.len(),
             QueryEdgeIterData::Wide(edges) => edges.len(),
-            QueryEdgeIterData::Shared(edges) => edges.len(),
+            QueryEdgeIterData::Snapshot(_, indices) => indices.len(),
         }
     }
 }
@@ -2371,86 +2398,126 @@ mod tests {
 
     #[test]
     #[cfg(not(feature = "shuttle"))]
-    fn sharing_preserves_dependency_order_and_generations() {
-        use crate::hash::FxIndexSet;
+    fn inherited_cycle_inputs_preserve_first_read_order() {
+        use super::{CycleRole, Flattened, QueryEdgesData};
 
-        let mut cache = super::CycleEdgeCache::default();
         let extra = || QueryRevisionsExtra(Some(QueryRevisionsExtraInner::empty()));
-        let inputs: FxIndexSet<_> = (0..512).map(|i| QueryEdge::input(key(1, i, 0))).collect();
-        let first = OriginAndExtra::from_query(&inputs, false, extra(), Some(&mut cache));
-
-        // Move a run to the front, remove one input, and change another input's
-        // generation. Its hash is unchanged, but the stored edge must change.
-        let mut reordered: FxIndexSet<_> = inputs[384..]
-            .iter()
-            .chain(&inputs[..384])
-            .copied()
-            .collect();
-        reordered.shift_remove_index(55);
-        reordered.shift_remove(&QueryEdge::input(key(1, 77, 0)));
-        reordered.shift_insert(77, QueryEdge::input(key(1, 77, 1)));
-        let mut second = OriginAndExtra::from_query(&reordered, true, extra(), Some(&mut cache));
-        second.extra_mut().unwrap().cycle_converged = true;
-        assert!(!first.extra().unwrap().cycle_converged);
-        assert!(
-            first.allocation_size() + second.allocation_size()
-                < 2 * inputs.len() * size_of::<PackedQueryEdge>()
-        );
-        drop(first);
-
-        let QueryOriginRef::DerivedUntracked(edges) = second.origin() else {
-            panic!("expected untracked derived origin");
-        };
-        let mut flattened = Vec::new();
-        edges.for_each_input(|edge| flattened.push(edge));
-        assert!(flattened.into_iter().eq(reordered.iter().copied()));
-        assert!(edges.iter().eq(reordered.iter().copied()));
-        assert!(edges.iter().rev().eq(reordered.iter().rev().copied()));
-        let mut actual = edges.iter();
-        let mut expected = reordered.iter().copied();
-        while expected.len() > 0 {
-            assert_eq!(actual.len(), expected.len());
-            assert_eq!(actual.next(), expected.next());
-            assert_eq!(actual.next_back(), expected.next_back());
+        let input = |i| QueryEdge::input(key(1, i, 0));
+        let mut flat = Flattened::default();
+        flat.begin(CycleRole::Head, 256);
+        for i in 0..256 {
+            flat.insert(input(i));
         }
-        assert_eq!(actual.len(), 0);
-        assert_eq!(actual.next(), None);
-        assert_eq!(actual.next_back(), None);
+        let head = flat.finish(false, extra());
+
+        // Reorder both ends and adjacent inputs. Another generation of the
+        // same key must remain distinct even though the two inputs hash alike.
+        let prefix = [
+            input(255),
+            QueryEdge::input(key(1, 77, 1)),
+            input(0),
+            input(1),
+            input(77),
+        ];
+        flat.begin(CycleRole::Participant, prefix.len() + 3);
+        for edge in prefix {
+            flat.insert(edge);
+        }
+        flat.inherit(head.origin());
+        flat.insert(input(100));
+        flat.insert(input(256));
+        let participant = flat.finish(true, extra());
+
+        let QueryEdgesData::Snapshot(base) = head.origin().edges().data else {
+            panic!()
+        };
+        let QueryOriginRef::DerivedUntracked(edges) = participant.origin() else {
+            panic!()
+        };
+        let QueryEdgesData::Snapshot(shared) = edges.data else {
+            panic!()
+        };
+        assert_eq!(base.shared_allocation(), shared.shared_allocation());
+        drop(head);
+
+        let mut expected = prefix.to_vec();
+        expected.extend((2..255).filter(|&i| i != 77).map(input));
+        expected.push(input(256));
+        assert_eq!(edges.iter().collect::<Vec<_>>(), expected);
+        let mut iter = edges.iter();
+        assert_eq!(iter.next(), Some(input(255)));
+        assert_eq!(iter.next_back(), Some(input(256)));
+        assert_eq!(iter.len(), expected.len() - 2);
+        assert!(
+            iter.rev()
+                .eq(expected[1..expected.len() - 1].iter().rev().copied())
+        );
+
+        let mut visited = Vec::new();
+        let result = edges.try_for_each(|edge| {
+            visited.push(edge);
+            if edge == input(80) { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(result, Err(()));
+        let stop = expected.iter().position(|&edge| edge == input(80)).unwrap();
+        assert_eq!(visited, expected[..=stop]);
 
         #[cfg(feature = "persistence")]
-        {
-            let serialized = serde_json::to_string(&edges).unwrap();
-            let restored: Vec<QueryEdge> = serde_json::from_str(&serialized).unwrap();
-            assert!(restored.into_iter().eq(reordered.iter().copied()));
-        }
-
-        #[cfg(not(feature = "persistence"))]
-        {
-            second.clear_edges();
-            assert!(second.extra().unwrap().cycle_converged);
-            assert!(second.origin().edges().iter().next().is_none());
-        }
+        assert_eq!(
+            serde_json::to_value(edges).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
     }
 
     #[test]
     #[cfg(not(feature = "shuttle"))]
-    fn cycle_with_an_output_preserves_its_position() {
-        let mut cache = super::CycleEdgeCache::default();
+    fn inherited_cycle_inputs_can_be_materialized() {
+        use super::{CycleRole, Flattened, QueryEdgesData};
+
         let extra = || QueryRevisionsExtra(Some(QueryRevisionsExtraInner::empty()));
-        let mut inputs = (0..512).map(|i| QueryEdge::input(key(1, i, 0))).collect();
-        let _first = OriginAndExtra::from_query(&inputs, false, extra(), Some(&mut cache));
+        let input = |i| QueryEdge::input(key(1, i, 0));
+        let mut flat = Flattened::default();
+        flat.begin(CycleRole::Head, 256);
+        for i in 0..256 {
+            flat.insert(input(i));
+        }
+        let head = flat.finish(false, extra());
+
+        // A participant that reads most of the inputs itself can release the
+        // old list. Its own first reads still determine the order.
+        flat.begin(CycleRole::Participant, 193);
+        for i in 64..256 {
+            flat.insert(input(i));
+        }
+        flat.inherit(head.origin());
+        let participant = flat.finish(false, extra());
+        let QueryEdgesData::Snapshot(base) = head.origin().edges().data else {
+            panic!()
+        };
+        let expected = || (64..256).chain(0..64).map(input);
+        assert!(participant.origin().edges().iter().eq(expected()));
+        let QueryEdgesData::Snapshot(new) = participant.origin().edges().data else {
+            panic!()
+        };
+        assert_ne!(base.shared_allocation().0, new.shared_allocation().0);
+
+        // An output forces a wide origin. Only inputs propagate to the next reader.
+        flat.begin(CycleRole::Participant, 2);
         let output = QueryEdge::output(key(2, 0, 0));
-        inputs.shift_insert(200, output);
-        let second = OriginAndExtra::from_query(&inputs, false, extra(), Some(&mut cache));
-        assert!(second.origin().edges().iter().eq(inputs.iter().copied()));
-        assert!(second.origin().outputs().eq([output.key()]));
-        let mut flattened = Vec::new();
-        second
-            .origin()
-            .edges()
-            .for_each_input(|edge| flattened.push(edge));
-        inputs.shift_remove(&output);
-        assert!(flattened.into_iter().eq(inputs.iter().copied()));
+        flat.insert(output);
+        flat.inherit(participant.origin());
+        let wide = flat.finish(false, extra());
+        assert_eq!(wide.origin().outputs().collect::<Vec<_>>(), [output.key()]);
+        assert!(
+            wide.origin()
+                .edges()
+                .iter()
+                .eq([output].into_iter().chain(expected()))
+        );
+        flat.begin(CycleRole::Head, 1);
+        flat.inherit(wide.origin());
+        let inherited = flat.finish(false, extra());
+        assert!(inherited.origin().edges().iter().eq(expected()));
     }
 
     #[test]

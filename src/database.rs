@@ -425,7 +425,7 @@ pub(crate) use memory_usage::{MemoInfo, SlotInfo};
 
 #[cfg(feature = "salsa_unstable")]
 mod memory_usage {
-    use hashbrown::HashMap;
+    use hashbrown::{HashMap, HashSet};
 
     use crate::Database;
 
@@ -443,6 +443,7 @@ mod memory_usage {
             let _ = self.zalsa_mut();
 
             let mut queries = HashMap::new();
+            let mut shared_allocations = HashSet::new();
             let mut structs = Vec::new();
             let mut page_infos = self.zalsa().table().page_infos();
             let page_capacity = self.zalsa().table().page_capacity();
@@ -478,6 +479,14 @@ mod memory_usage {
                         info.count += 1;
                         info.size_of_fields += memo.output.size_of_fields;
                         info.size_of_metadata += memo.output.size_of_metadata;
+
+                        // Only live memos participate in this report. Replaced memos can
+                        // still own the same allocation until the next revision.
+                        if let Some((id, bytes)) = memo.shared_allocation
+                            && shared_allocations.insert(id)
+                        {
+                            info.size_of_metadata += bytes;
+                        }
 
                         if let Some(memo_heap_size) = memo.output.heap_size_of_fields {
                             info.heap_size_of_fields =
@@ -544,6 +553,9 @@ mod memory_usage {
         }
 
         /// Returns the total size of Salsa metadata of any instances of this ingredient, in bytes.
+        ///
+        /// When multiple queries share an allocation, its size is attributed to the first
+        /// query visited by `memory_usage`.
         pub fn size_of_metadata(&self) -> usize {
             self.size_of_metadata
         }
@@ -678,6 +690,8 @@ mod memory_usage {
     /// Memory usage information about a particular memo.
     pub struct MemoInfo {
         pub(crate) debug_name: &'static str,
+        /// Identity and byte size of shared metadata, excluded from `output.size_of_metadata`.
+        pub(crate) shared_allocation: Option<(usize, usize)>,
         pub(crate) output: SlotInfo,
     }
 

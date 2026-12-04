@@ -7,7 +7,7 @@ use crate::sync::Arc;
 use crate::table::memo::MemoTableTypes;
 use crate::tracked_struct::{Configuration, Value};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
-use crate::zalsa_local::QueryEdge;
+use crate::zalsa_local::{Flattened, QueryEdge};
 use crate::{DatabaseKeyIndex, Id};
 
 /// Created for each tracked struct.
@@ -87,7 +87,7 @@ where
         &self,
         _zalsa: &Zalsa,
         id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
+        flattened_input_outputs: &mut Flattened,
         _seen: &mut FxHashSet<crate::DatabaseKeyIndex>,
     ) {
         flattened_input_outputs.insert(QueryEdge::input(self.database_key_index(id)));

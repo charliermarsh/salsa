@@ -6,7 +6,7 @@ use crate::function::sync::ClaimResult;
 use crate::function::{Configuration, IngredientImpl, Reentrancy};
 use crate::table::memo::MemoSlot;
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
-use crate::zalsa_local::ZalsaLocal;
+use crate::zalsa_local::{CycleRole, ZalsaLocal};
 use crate::{Cancelled, DatabaseKeyIndex, Id};
 
 impl<C> IngredientImpl<C>
@@ -250,9 +250,10 @@ where
                     C::id_to_input(zalsa, id),
                 );
 
-                let revisions = complete_cycle_query(zalsa, active_query, iteration)
-                    .revisions
-                    .into_fixpoint_initial(database_key_index, iteration);
+                let revisions =
+                    complete_cycle_query(zalsa, active_query, iteration, CycleRole::Head)
+                        .revisions
+                        .into_fixpoint_initial(database_key_index, iteration);
                 // The initial memo is replaced without transferring ownership of tracked structs.
                 assert!(
                     revisions.tracked_struct_ids().is_empty(),

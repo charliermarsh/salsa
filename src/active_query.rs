@@ -11,9 +11,7 @@ use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
 use crate::tracked_struct::{Disambiguator, DisambiguatorMap, IdentityHash, IdentityMap};
-use crate::zalsa_local::{
-    CycleEdgeCache, OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra,
-};
+use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra};
 use crate::{
     Id,
     cycle::{CycleHeads, IterationStamp},
@@ -426,7 +424,14 @@ impl QueryStack {
             push_len,
         );
         let completion = active_query.prepare_completion(iteration, false);
-        completion.finish(&mut active_query.input_outputs, None)
+        let edges = &mut active_query.input_outputs;
+        // Copy in insertion order and clear the whole set. This avoids the
+        // index-removal bookkeeping of draining it one entry at a time.
+        let completed = completion.finish(|untracked, extra| {
+            OriginAndExtra::from_query(edges.iter().copied(), untracked, extra)
+        });
+        clear_input_outputs(edges);
+        completed
     }
 
     pub(crate) fn pop_detached_completion(
@@ -476,16 +481,11 @@ pub(crate) struct QueryCompletion {
 }
 
 impl QueryCompletion {
-    /// Builds the [`CompletedQuery`] from the given edges, leaving `input_outputs` empty
-    /// for reuse.
     pub(crate) fn finish(
         self,
-        input_outputs: &mut FxIndexSet<QueryEdge>,
-        cache: Option<&mut CycleEdgeCache>,
+        store: impl FnOnce(bool, QueryRevisionsExtra) -> OriginAndExtra,
     ) -> CompletedQuery {
-        let origin_and_extra =
-            OriginAndExtra::from_query(input_outputs, self.untracked_read, self.extra, cache);
-        clear_input_outputs(input_outputs);
+        let origin_and_extra = store(self.untracked_read, self.extra);
         CompletedQuery {
             revisions: QueryRevisions {
                 changed_at: self.changed_at,
@@ -501,7 +501,7 @@ impl QueryCompletion {
 }
 
 /// Clears a frame's edges or the thread-local set of flattened cycle dependencies.
-fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
+pub(crate) fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
     // Clearing a nonempty IndexSet resets hash control bytes in O(capacity). One large
     // query can leave thousands of small queries paying for the same oversized table.
     // The 16K floor avoids reallocating ordinary sets as query sizes fluctuate.

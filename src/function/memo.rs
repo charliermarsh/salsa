@@ -377,6 +377,7 @@ impl<C: Configuration> crate::table::memo::Memo for Memo<C> {
 
         crate::database::MemoInfo {
             debug_name: C::DEBUG_NAME,
+            shared_allocation: self.header.revisions.shared_allocation(),
             output: crate::database::SlotInfo {
                 size_of_metadata: size_of - std::mem::size_of::<C::Output<'static>>(),
                 debug_name: std::any::type_name::<C::Output<'static>>(),

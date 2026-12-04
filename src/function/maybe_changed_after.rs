@@ -10,7 +10,9 @@ use std::sync::atomic::Ordering;
 
 use crate::key::DatabaseKeyIndex;
 use crate::zalsa::{MemoIngredientIndex, Zalsa, ZalsaDatabase};
-use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
+use crate::zalsa_local::{
+    QueryEdge, QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal,
+};
 use crate::{Id, Revision};
 
 /// Result of memo validation.
@@ -592,7 +594,7 @@ fn deep_verify_edges(
     // they executed. It's possible that if the value of some input I0 is no longer
     // valid, then some later input I1 might never have executed at all, so verifying
     // it is still up to date is meaningless.
-    for edge in edges {
+    let verify = |edge: QueryEdge| {
         match edge.kind() {
             QueryEdgeKind::Input => {
                 let dependency_index = edge.key();
@@ -600,7 +602,7 @@ fn deep_verify_edges(
 
                 match input_result {
                     VerifyResult::Changed => {
-                        return VerifyResult::changed();
+                        return Err(());
                     }
                     #[cfg(feature = "accumulator")]
                     VerifyResult::Unchanged { accumulated } => {
@@ -631,6 +633,10 @@ fn deep_verify_edges(
                 dependency_index.mark_validated_output(zalsa, database_key_index);
             }
         }
+        Ok(())
+    };
+    if edges.try_for_each(verify).is_err() {
+        return VerifyResult::changed();
     }
     let result = VerifyResult::unchanged_with_accumulated(
         #[cfg(feature = "accumulator")]

@@ -21,7 +21,7 @@ use crate::table::Table;
 use crate::table::memo::{MemoSlot, MemoTableTypes};
 use crate::views::DatabaseDownCaster;
 use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa};
-use crate::zalsa_local::QueryEdge;
+use crate::zalsa_local::{Flattened, QueryEdge};
 use crate::{Cycle, Id, Revision};
 
 #[cfg(feature = "accumulator")]
@@ -454,7 +454,7 @@ where
         &self,
         zalsa: &Zalsa,
         id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
+        flattened_input_outputs: &mut Flattened,
         seen: &mut FxHashSet<DatabaseKeyIndex>,
     ) {
         flatten_cycle_head_dependencies(
@@ -630,7 +630,7 @@ fn flatten_cycle_head_dependencies(
     zalsa: &Zalsa,
     database_key_index: DatabaseKeyIndex,
     cycle_recovery_strategy: CycleRecoveryStrategy,
-    flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
+    flattened_input_outputs: &mut Flattened,
     seen: &mut FxHashSet<DatabaseKeyIndex>,
 ) {
     let Some(memo) = ingredient.memo(zalsa, database_key_index.key_index()) else {
@@ -652,23 +652,10 @@ fn flatten_cycle_head_dependencies(
     }
 
     let origin = memo_header.origin();
-
     match cycle_recovery_strategy {
-        // Queries with cycle handling already flattened their own dependencies when completing
-        // the query. Cycle participants commonly share most of those inputs, often in long
-        // contiguous runs, so compare by ordered index to avoid a hash-table lookup for every
-        // edge. On a mismatch, `insert_full` preserves insertion order and resynchronizes the
-        // expected index.
+        // Inherit the exact inputs of the provisional memo we just read.
         CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
-            let mut expected_index = 0;
-            origin.edges().for_each_input(|input| {
-                if flattened_input_outputs.get_index(expected_index) == Some(&input) {
-                    expected_index += 1;
-                } else {
-                    let (index, _) = flattened_input_outputs.insert_full(input);
-                    expected_index = index + 1;
-                }
-            });
+            flattened_input_outputs.inherit(origin);
         }
         // For regular queries, recurse
         CycleRecoveryStrategy::Panic => {
